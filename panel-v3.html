@@ -644,9 +644,16 @@ async function ghForceSave() {
   btn.textContent = '↑ Guardando…';
   btn.disabled = true;
   try {
+    const { uploaded, noLocal } = await _ghUploadMissing(btn);
+    btn.textContent = '↑ Guardando…';
     await _ghPutJSON('data/asset-registry.json', _registry, 'config: update asset-registry');
     await _ghPutJSON('data/layer-config.json', { layers: _layers }, 'config: update layer-config');
-    showToast('✓ Guardado en GitHub\nDisponible para todos en ~1 min', 'success', 4000);
+    _save();
+    renderCenter();
+    let msg = '✓ Guardado en GitHub\nDisponible para todos en ~1 min';
+    if (uploaded) msg += `\n${uploaded} archivo(s) faltante(s) subido(s)`;
+    if (noLocal.length) msg += `\n⚠ Sin copia local (volver a subir): ${noLocal.join(', ')}`;
+    showToast(msg, noLocal.length ? 'warn' : 'success', noLocal.length ? 12000 : 5000);
     _isDirty = false;
     document.getElementById('dirty-indicator').classList.remove('visible');
   } catch(e) {
@@ -655,6 +662,39 @@ async function ghForceSave() {
     btn.textContent = '↑ Guardar';
     btn.disabled = false;
   }
+}
+
+async function _ghListPaths() {
+  const res = await fetch(`https://api.github.com/repos/${GH_REPO}/git/trees/${GH_BRANCH}?recursive=1&t=${Date.now()}`, {
+    headers: { Authorization: `Bearer ${_ghToken()}`, Accept: 'application/vnd.github+json' },
+  });
+  if (!res.ok) throw new Error(`GitHub tree ${res.status}`);
+  const data = await res.json();
+  return new Set(data.tree.filter(t => t.type === 'blob').map(t => t.path));
+}
+
+// Sube los archivos del registro que no existen en el repo, usando la copia de IndexedDB
+async function _ghUploadMissing(btn) {
+  const existing = await _ghListPaths();
+  const missing = _registry.assets.filter(a => a.src && !a.src.startsWith('blob:') && !existing.has(a.src));
+  let uploaded = 0;
+  const noLocal = [];
+  for (const [i, asset] of missing.entries()) {
+    const blob = await _idbGet(asset.id);
+    if (!blob) { noLocal.push(asset.label || asset.id); continue; }
+    btn.textContent = `↑ Subiendo ${i + 1}/${missing.length}…`;
+    let out = blob;
+    let src = asset.src;
+    if (/\.(png|jpe?g)$/i.test(src)) {
+      ({ blob: out } = await _optimizeImage(new File([blob], src.split('/').pop(), { type: blob.type })));
+      src = src.replace(/\.(png|jpe?g)$/i, '.webp');
+    }
+    if (!existing.has(src)) await _ghPutFile(src, out, `assets: add ${src}`);
+    asset.src = src;
+    await _idbPut(asset.id, out);
+    uploaded++;
+  }
+  return { uploaded, noLocal };
 }
 
 // Publicar un asset + JSONs a GitHub

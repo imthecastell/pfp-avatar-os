@@ -635,19 +635,7 @@ const HAIR_PRESETS = [
 async function init() {
   State.load();
 
-  const t = Date.now();
-  const [layersData, registryData] = await Promise.all([
-    fetch(`data/layer-config.json?t=${t}`).then(r => r.json()),
-    fetch(`data/asset-registry.json?t=${t}`).then(r => r.json()),
-  ]);
-
-  // Preferir datos del admin (localStorage) sobre los archivos JSON si existen
-  const adminLayers   = localStorage.getItem('avatar-os-admin-layers-v3');
-  const adminRegistry = localStorage.getItem('avatar-os-admin-registry-v3');
-  const testMode      = localStorage.getItem('avatar-os-admin-test-mode') === '1';
-
-  _layers   = (adminLayers   ? JSON.parse(adminLayers)   : layersData).layers.sort((a, b) => a.order - b.order);
-  _registry = adminRegistry  ? JSON.parse(adminRegistry) : registryData;
+  const testMode = await _loadData();
 
   // Banner modo test
   if (testMode) {
@@ -659,7 +647,9 @@ async function init() {
   }
 
   // Selección inicial aleatoria si no hay estado guardado
-  if (!Object.keys(State.getSelectedAssets()).length) {
+  const ids = new Set(_registry.assets.map(a => a.id));
+  const saved = Object.values(State.getSelectedAssets());
+  if (!saved.length || saved.some(id => !ids.has(id))) {
     _applyRandomSelections();
   }
 
@@ -680,6 +670,65 @@ async function init() {
   document.getElementById('keyword-input').addEventListener('keydown', e => {
     if (e.key === 'Enter') handleKeyword();
   });
+}
+
+// ── Carga de datos ──
+// Modo test: config del admin (localStorage) + archivos aún no publicados (IndexedDB del admin).
+// Modo normal: lo publicado. En ambos se ocultan los assets cuyo archivo no existe.
+async function _loadData() {
+  const testMode    = localStorage.getItem('avatar-os-admin-test-mode') === '1';
+  const adminLayers = localStorage.getItem('avatar-os-admin-layers-v3');
+  const adminReg    = localStorage.getItem('avatar-os-admin-registry-v3');
+
+  if (testMode && adminLayers && adminReg) {
+    const parsed = JSON.parse(adminLayers);
+    _layers   = Array.isArray(parsed) ? parsed : parsed.layers;
+    _registry = JSON.parse(adminReg);
+    await _attachAdminBlobs();
+  } else {
+    const t = Date.now();
+    const [ld, rd] = await Promise.all([
+      fetch(`data/layer-config.json?t=${t}`).then(r => r.json()),
+      fetch(`data/asset-registry.json?t=${t}`).then(r => r.json()),
+    ]);
+    _layers   = ld.layers;
+    _registry = rd;
+  }
+  _layers.sort((a, b) => a.order - b.order);
+  await _dropMissingAssets();
+  return testMode;
+}
+
+async function _attachAdminBlobs() {
+  let db;
+  try {
+    db = await new Promise((res, rej) => {
+      const req = indexedDB.open('avatar-os-blobs', 1);
+      req.onupgradeneeded = e => e.target.result.createObjectStore('blobs');
+      req.onsuccess = e => res(e.target.result);
+      req.onerror   = e => rej(e.target.error);
+    });
+  } catch { return; }
+  await Promise.all(_registry.assets.map(asset => new Promise(res => {
+    const req = db.transaction('blobs', 'readonly').objectStore('blobs').get(asset.id);
+    req.onsuccess = e => {
+      const blob = e.target.result;
+      if (blob) { asset._srcHint = asset.src; asset.src = URL.createObjectURL(blob); }
+      res();
+    };
+    req.onerror = () => res();
+  })));
+  db.close();
+}
+
+async function _dropMissingAssets() {
+  const checks = await Promise.all(_registry.assets.map(async a => {
+    if (!a.src || a.src.startsWith('blob:')) return true;
+    try { return (await fetch(a.src, { method: 'HEAD' })).ok; } catch { return false; }
+  }));
+  const missing = _registry.assets.filter((_, i) => !checks[i]);
+  if (missing.length) console.warn('Assets sin archivo (ocultos):', missing.map(a => a.src));
+  _registry.assets = _registry.assets.filter((_, i) => checks[i]);
 }
 
 // ── Assets por capa ──
@@ -743,24 +792,7 @@ async function doSync() {
   btn.textContent = '…';
   btn.disabled = true;
   try {
-    const testMode    = localStorage.getItem('avatar-os-admin-test-mode') === '1';
-    const adminLayers = localStorage.getItem('avatar-os-admin-layers-v3');
-    const adminReg    = localStorage.getItem('avatar-os-admin-registry-v3');
-
-    if (testMode && adminLayers && adminReg) {
-      // Modo test: leer del admin en localStorage (cambios sin publicar)
-      _layers   = JSON.parse(adminLayers).layers.sort((a, b) => a.order - b.order);
-      _registry = JSON.parse(adminReg);
-    } else {
-      // Modo normal: leer desde GitHub Pages
-      const t = Date.now();
-      const [ld, rd] = await Promise.all([
-        fetch(`data/layer-config.json?t=${t}`).then(r => r.json()),
-        fetch(`data/asset-registry.json?t=${t}`).then(r => r.json()),
-      ]);
-      _layers   = ld.layers.sort((a, b) => a.order - b.order);
-      _registry = rd;
-    }
+    await _loadData();
     Engine.clearCache();
     AssetLoader.clearCache();
     buildLayersUI();

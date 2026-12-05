@@ -44,9 +44,9 @@ const Engine = (() => {
       try {
         img = await _loadBitmapImage(src);
       } catch(e) {
-        // Fallback: placeholder SVG
-        const svgText = SVGProcessor.generatePlaceholder(layer.id);
-        img = await AssetLoader.svgToImage(svgText);
+        // Archivo inexistente: omitir la capa en vez de tapar el avatar
+        console.warn(`Engine: no se pudo cargar ${src}`);
+        return null;
       }
     } else {
       // SVG o placeholder — pipeline normal
@@ -54,6 +54,7 @@ const Engine = (() => {
       try {
         svgText = await AssetLoader.loadSVGText(src);
       } catch (e) {
+        if (asset.src) { console.warn(`Engine: no se pudo cargar ${src}`); return null; }
         svgText = SVGProcessor.generatePlaceholder(layer.id);
       }
 
